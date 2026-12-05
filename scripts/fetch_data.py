@@ -80,13 +80,26 @@ def request_page(session, page):
         "fields": FIELDS,
         "fields1": FIELDS1,
     }
-    response = session.get(
-        EASTMONEY_URL,
-        params=params,
-        timeout=(8, 25),
-    )
-    if response.status_code == 429:
-        raise RuntimeError("东方财富接口返回 HTTP 429，已停止请求以避免延长限流")
+    response = None
+    for attempt in range(3):
+        response = session.get(
+            EASTMONEY_URL,
+            params=params,
+            timeout=(8, 25),
+        )
+        if response.status_code == 429:
+            raise RuntimeError("东方财富接口返回 HTTP 429，已停止请求以避免延长限流")
+        if response.status_code in (500, 502, 503, 504) and attempt < 2:
+            wait = 2 ** (attempt + 1)
+            logging.warning(
+                "第%s页遇到HTTP %s，%s秒后有限重试",
+                page,
+                response.status_code,
+                wait,
+            )
+            time.sleep(wait)
+            continue
+        break
     if response.status_code >= 500:
         raise requests.HTTPError(f"东方财富服务器错误：HTTP {response.status_code}")
     response.raise_for_status()
