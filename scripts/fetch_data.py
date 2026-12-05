@@ -1,54 +1,318 @@
-import json, logging, random, time
+import json
+import logging
+import math
+import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
 import akshare as ak
 import pandas as pd
-ROOT=Path(__file__).resolve().parents[1]; OUT=ROOT/"data/latest.json"; TZ=ZoneInfo("Asia/Shanghai")
-logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
+LATEST_FILE = DATA_DIR / "latest.json"
+HISTORY_FILE = DATA_DIR / "history.json"
+TZ = ZoneInfo("Asia/Shanghai")
+EASTMONEY_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+PAGE_SIZE = 500
+MAX_HISTORY_DAYS = 90
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+
+FIELDS = "f12,f14,f2,f3,f62,f184"
+FIELDS1 = "f1,f2,f3,f4,f5,f6,f7,f8"
+MARKET_FILTER = (
+    "m:0+t:6+f:!2,m:0+t:13+f:!2,m:0+t:80+f:!2,"
+    "m:1+t:2+f:!2,m:1+t:23+f:!2,m:0+t:7+f:!2,m:1+t:3+f:!2"
+)
+
+
+def atomic_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    temp.replace(path)
+
+
 def get_constituents():
- d=ak.index_stock_cons_csindex(symbol="000300"); cc=next((c for c in ["成分券代码","成分股代码","证券代码"] if c in d.columns),None); nc=next((c for c in ["成分券名称","成分股名称","证券简称"] if c in d.columns),None)
- if not cc or not nc or d.empty: raise RuntimeError("沪深300成分股接口字段变化："+str(list(d.columns)))
- a=[{"code":str(r[cc]).zfill(6),"name":str(r[nc])} for _,r in d.iterrows() if str(r[cc]).isdigit()]
- if len(a)<250: raise RuntimeError("成分股数量异常："+str(len(a)))
- return a
-def fetch(code):
- market="sh" if code.startswith(("6","9")) else "sz"; err=None
- for i in range(4):
-  try:
-   d=ak.stock_individual_fund_flow(stock=code,market=market)
-   if d is None or d.empty: raise RuntimeError("资金流数据为空")
-   if "日期" not in d or "主力净流入-净额" not in d: raise RuntimeError("资金流字段变化："+str(list(d.columns)))
-   d=d.copy(); d["日期"]=pd.to_datetime(d["日期"],errors="coerce"); d["主力净流入-净额"]=pd.to_numeric(d["主力净流入-净额"],errors="coerce")
-   if "主力净流入-净占比" in d: d["主力净流入-净占比"]=pd.to_numeric(d["主力净流入-净占比"].astype(str).str.replace("%","",regex=False),errors="coerce")
-   return d.dropna(subset=["日期","主力净流入-净额"]).sort_values("日期",ascending=False)
-  except Exception as e: err=e; time.sleep((i+1)*2+random.random())
- raise RuntimeError(str(err))
-def build(s,d):
- d=d.head(60); nc="主力净流入-净额"; pc="主力净流入-净占比"; flows={}
- for k,n in [("1",1),("5",5),("20",20),("60",60)]:
-  x=d.head(n); flows[k]={"net":round(float(x[nc].sum()),2),"strength":round(float(x[pc].dropna().mean()),4) if pc in x and x[pc].notna().any() else None,"days":len(x)} if len(x)==n else {"net":None,"strength":None,"days":len(x)}
- vals=d[nc].tolist(); streak=0
- for v in vals:
-  if v>0: streak+=1
-  else: break
- ratios=d[pc].dropna().tolist() if pc in d else []; r1=ratios[0] if ratios else None; r5=sum(ratios[:5])/min(5,len(ratios)) if ratios else None; r20=sum(ratios[:20])/min(20,len(ratios)) if ratios else None
- strengthen=r1 is not None and r5 is not None and r20 is not None and r1>r5>r20 and vals and vals[0]>0
- signals=[]
- if streak>=5: signals.append("连续5日流入")
- elif streak>=3: signals.append("连续3日流入")
- if strengthen: signals.append("资金强度增强")
- if flows["20"]["net"] is not None and flows["60"]["net"] is not None and flows["20"]["net"]>0 and flows["60"]["net"]>0: signals.append("中长期持续流入")
- last=d.iloc[0]; return {"code":s["code"],"name":s["name"],"close":None,"change":None,"flow":flows,"signals":signals,"positive_streak":streak,"latest_trade_date":last["日期"].strftime("%Y-%m-%d")}
+    frame = ak.index_stock_cons_csindex(symbol="000300")
+    code_col = next(
+        (c for c in ("成分券代码", "成分股代码", "证券代码") if c in frame.columns),
+        None,
+    )
+    name_col = next(
+        (c for c in ("成分券名称", "成分股名称", "证券简称") if c in frame.columns),
+        None,
+    )
+    if frame.empty or not code_col or not name_col:
+        raise RuntimeError(f"沪深300成分股接口字段异常：{list(frame.columns)}")
+
+    stocks = {}
+    for _, row in frame.iterrows():
+        code = str(row[code_col]).strip().zfill(6)
+        if code.isdigit() and len(code) == 6:
+            stocks[code] = str(row[name_col]).strip()
+
+    if len(stocks) < 250:
+        raise RuntimeError(f"沪深300成分股数量异常：{len(stocks)}")
+    return stocks
+
+
+def request_page(session, page):
+    params = {
+        "fid": "f62",
+        "po": "1",
+        "pz": str(PAGE_SIZE),
+        "pn": str(page),
+        "np": "1",
+        "fltt": "2",
+        "invt": "2",
+        "ut": "b2884a393a59ad64002292a3e90d46a5",
+        "fs": MARKET_FILTER,
+        "fields": FIELDS,
+        "fields1": FIELDS1,
+    }
+    response = session.get(
+        EASTMONEY_URL,
+        params=params,
+        timeout=(8, 25),
+    )
+    if response.status_code == 429:
+        raise RuntimeError("东方财富接口返回 HTTP 429，已停止请求以避免延长限流")
+    if response.status_code >= 500:
+        raise requests.HTTPError(f"东方财富服务器错误：HTTP {response.status_code}")
+    response.raise_for_status()
+    payload = response.json()
+    data = payload.get("data")
+    if not data or data.get("diff") is None:
+        raise RuntimeError(f"东方财富返回数据结构异常：{str(payload)[:300]}")
+    return data
+
+
+def fetch_market_flows():
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+            ),
+            "Referer": "https://data.eastmoney.com/",
+            "Accept": "application/json,text/plain,*/*",
+        }
+    )
+
+    first = request_page(session, 1)
+    total = int(first.get("total") or 0)
+    if total <= 0:
+        raise RuntimeError("东方财富资金流排名未返回有效总数")
+
+    pages = math.ceil(total / PAGE_SIZE)
+    records = []
+    for page in range(1, pages + 1):
+        if page == 1:
+            data = first
+        else:
+            time.sleep(0.45)
+            data = request_page(session, page)
+
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):
+            diff = list(diff.values())
+        records.extend(diff)
+        logging.info("资金流数据分页：%s/%s，累计%s条", page, pages, len(records))
+
+    if len(records) < 3000:
+        raise RuntimeError(f"全市场资金流返回数量异常：{len(records)}")
+    return records
+
+
+def number(value):
+    try:
+        if value is None or value == "-":
+            return None
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def load_history():
+    if not HISTORY_FILE.exists():
+        return {}
+    try:
+        content = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return content.get("snapshots", {}) if isinstance(content, dict) else {}
+    except Exception as exc:
+        logging.warning("历史缓存无法读取，将新建缓存：%s", exc)
+        return {}
+
+
+def build_stock(code, name, daily, history_dates):
+    series = [
+        snapshot["stocks"][code]
+        for day in history_dates
+        if code in snapshot_stocks(snapshots_cache[day])
+    ]
+    series = series[-60:]
+
+    flow = {}
+    for key, count in (("1", 1), ("5", 5), ("20", 20), ("60", 60)):
+        window = series[-count:]
+        if len(window) == count:
+            flow[key] = {
+                "net": round(sum(x["net"] for x in window), 2),
+                "strength": round(
+                    sum(x["strength"] for x in window if x["strength"] is not None)
+                    / max(1, sum(x["strength"] is not None for x in window)),
+                    4,
+                )
+                if any(x["strength"] is not None for x in window)
+                else None,
+                "days": count,
+            }
+        else:
+            flow[key] = {"net": None, "strength": None, "days": len(window)}
+
+    streak = 0
+    for item in reversed(series):
+        if item["net"] > 0:
+            streak += 1
+        else:
+            break
+
+    latest_ratio = daily["strength"]
+    five_ratio = flow["5"]["strength"]
+    twenty_ratio = flow["20"]["strength"]
+    strengthening = (
+        latest_ratio is not None
+        and five_ratio is not None
+        and twenty_ratio is not None
+        and latest_ratio > five_ratio > twenty_ratio
+        and daily["net"] > 0
+    )
+
+    signals = []
+    if streak >= 5:
+        signals.append("连续5日流入")
+    elif streak >= 3:
+        signals.append("连续3日流入")
+    if strengthening:
+        signals.append("资金强度增强")
+    if (
+        flow["20"]["net"] is not None
+        and flow["60"]["net"] is not None
+        and flow["20"]["net"] > 0
+        and flow["60"]["net"] > 0
+    ):
+        signals.append("中长期持续流入")
+
+    return {
+        "code": code,
+        "name": name,
+        "close": daily["close"],
+        "change": daily["change"],
+        "flow": flow,
+        "signals": signals,
+        "positive_streak": streak,
+        "latest_trade_date": daily["date"],
+    }
+
+
+def snapshot_stocks(snapshot):
+    return snapshot.get("stocks", {})
+
+
 def main():
- now=datetime.now(TZ); stocks=get_constituents(); out=[]; fails=[]; logging.info("沪深300成分股：%s",len(stocks))
- for i,s in enumerate(stocks,1):
-  try: out.append(build(s,fetch(s["code"])))
-  except Exception as e: logging.warning("%s %s",s["code"],e); fails.append(s["code"])
-  if i%25==0: logging.info("进度 %s/%s，成功%s",i,len(stocks),len(out))
-  time.sleep(.2+random.random()*.12)
- if len(out)<240: raise RuntimeError(f"有效数据仅{len(out)}只，低于240只，保留上次数据")
- dates=[x["latest_trade_date"] for x in out]; trade=max(set(dates),key=dates.count)
- payload={"status":"ok" if len(out)>=285 else "partial","updated_at":now.isoformat(),"trade_date":trade,"source":"Eastmoney via AkShare","index":"沪深300","constituent_count":len(stocks),"valid_count":len(out),"failed_count":len(fails),"failures":fails,"stocks":sorted(out,key=lambda x:x["code"])}
- OUT.parent.mkdir(exist_ok=True); tmp=OUT.with_suffix(".tmp"); tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding="utf-8"); tmp.replace(OUT); logging.info("完成：%s/%s",len(out),len(stocks))
-if __name__=="__main__": main()
+    now = datetime.now(TZ)
+    snapshot_date = now.strftime("%Y-%m-%d")
+    logging.info("开始采集沪深300资金流，采集日期：%s", snapshot_date)
+
+    constituents = get_constituents()
+    logging.info("沪深300成分股数量：%s", len(constituents))
+
+    raw_records = fetch_market_flows()
+    constituent_codes = set(constituents)
+    daily_stocks = {}
+
+    for item in raw_records:
+        code = str(item.get("f12", "")).zfill(6)
+        if code not in constituent_codes:
+            continue
+        net = number(item.get("f62"))
+        if net is None:
+            continue
+        daily_stocks[code] = {
+            "net": net,
+            "strength": number(item.get("f184")),
+            "close": number(item.get("f2")),
+            "change": number(item.get("f3")),
+            "date": snapshot_date,
+        }
+
+    valid = len(daily_stocks)
+    logging.info("沪深300有效数据：%s/%s", valid, len(constituents))
+    if valid < 240:
+        raise RuntimeError(f"有效成分股仅{valid}只，低于240只；不会覆盖上次正式数据")
+
+    snapshots = load_history()
+    # 同一交易日重复运行时覆盖当天快照，不重复累加。
+    snapshots[snapshot_date] = {"stocks": daily_stocks}
+    dates = sorted(snapshots.keys())[-MAX_HISTORY_DAYS:]
+    snapshots = {day: snapshots[day] for day in dates}
+    global snapshots_cache
+    snapshots_cache = snapshots
+
+    stocks = []
+    for code, name in constituents.items():
+        daily = daily_stocks.get(code)
+        if daily is None:
+            continue
+        stocks.append(build_stock(code, name, daily, dates))
+
+    stocks.sort(key=lambda item: item["code"])
+    total_flow = sum(x["flow"]["1"]["net"] or 0 for x in stocks)
+    positive_count = sum(1 for x in stocks if (x["flow"]["1"]["net"] or 0) > 0)
+
+    history_payload = {
+        "updated_at": now.isoformat(),
+        "description": "每日收盘后东方财富沪深300成分股主力资金快照；同日重复运行覆盖，不重复累计",
+        "snapshots": snapshots,
+    }
+    latest_payload = {
+        "status": "ok" if valid >= 285 else "partial",
+        "updated_at": now.isoformat(),
+        "trade_date": snapshot_date,
+        "date_label": "采集日期（非交易日可能对应最近一次有效行情）",
+        "source": "Eastmoney push2 via paginated market ranking API",
+        "index": "沪深300",
+        "constituent_count": len(constituents),
+        "valid_count": valid,
+        "failed_count": len(constituents) - valid,
+        "history_sessions": len(dates),
+        "total_daily_net_flow": round(total_flow, 2),
+        "positive_count": positive_count,
+        "stocks": stocks,
+    }
+
+    atomic_json(HISTORY_FILE, history_payload)
+    atomic_json(LATEST_FILE, latest_payload)
+    logging.info(
+        "采集完成：有效%s/%s，历史快照%s天；5/20/60日指标将在积累足够交易日后自动补齐",
+        valid,
+        len(constituents),
+        len(dates),
+    )
+
+
+if __name__ == "__main__":
+    snapshots_cache = {}
+    main()
