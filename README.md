@@ -25,6 +25,10 @@
 
 主力资金是数据商按订单规模分类估算，不等于机构真实账户资金流或持仓变化。它适合观察资金方向，不应单独作为买卖依据。
 
+## 首次启用 GitHub Pages
+
+首次发布前，仓库所有者需要在 GitHub 仓库中打开 Settings → Pages → Build and deployment，将 Source 设置为 GitHub Actions。当前 GitHub App 连接没有创建 Pages 站点的管理权限，因此不能替用户完成这项一次性设置。完成后，后续提交会自动部署。
+
 ## 自动更新
 
 GitHub Actions 在工作日北京时间16:20运行。也可以在 Actions 中手动触发。数据工作流单次超时上限20分钟，并使用并发组避免重复运行。
