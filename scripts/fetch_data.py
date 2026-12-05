@@ -57,7 +57,7 @@ def get_constituents():
 
     stocks = {}
     for _, row in frame.iterrows():
-        code = str(row[code_col]).strip().zfill(6)
+        code = str(row[code_col]).strip().split(".")[0].zfill(6)
         if code.isdigit() and len(code) == 6:
             stocks[code] = str(row[name_col]).strip()
 
