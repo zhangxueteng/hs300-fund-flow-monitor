@@ -84,7 +84,7 @@ def request_page(session, page):
     response = None
     last_error = None
     # Rotate Eastmoney edge hosts on transient errors; use bounded backoff.
-    for attempt in range(8):
+    for attempt in range(15):
         host = EASTMONEY_HOSTS[attempt % len(EASTMONEY_HOSTS)]
         try:
             response = session.get(
@@ -110,8 +110,8 @@ def request_page(session, page):
             break
         except requests.RequestException as exc:
             last_error = str(exc)
-            if attempt == 7:
-                raise
+            if attempt == 14:
+                break
             wait = min(2 ** (attempt // len(EASTMONEY_HOSTS) + 1), 12)
             logging.warning(
                 "第%s页请求异常（%s），%s秒后切换节点重试",
@@ -142,6 +142,7 @@ def fetch_market_flows():
             ),
             "Referer": "https://data.eastmoney.com/",
             "Accept": "application/json,text/plain,*/*",
+            "Connection": "close",
         }
     )
 
