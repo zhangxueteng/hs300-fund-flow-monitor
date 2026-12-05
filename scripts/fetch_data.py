@@ -17,7 +17,7 @@ HISTORY_FILE = DATA_DIR / "history.json"
 TZ = ZoneInfo("Asia/Shanghai")
 EASTMONEY_HOSTS = ["https://push2delay.eastmoney.com", "https://push2.eastmoney.com", "https://82.push2.eastmoney.com", "https://7.push2.eastmoney.com", "https://1.push2.eastmoney.com"]
 EASTMONEY_PATH = "/api/qt/clist/get"
-PAGE_SIZE = 100
+PAGE_SIZE = 5000
 MAX_HISTORY_DAYS = 90
 
 logging.basicConfig(
@@ -157,7 +157,7 @@ def fetch_market_flows():
         if page == 1:
             data = first
         else:
-            time.sleep(2.5)
+            time.sleep(1.2)
             data = request_page(session, page)
 
         diff = data.get("diff") or []
