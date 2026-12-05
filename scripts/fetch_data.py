@@ -158,9 +158,9 @@ def load_history():
 
 def build_stock(code, name, daily, history_dates):
     series = [
-        snapshot["stocks"][code]
+        snapshots_cache[day]["stocks"][code]
         for day in history_dates
-        if code in snapshot_stocks(snapshots_cache[day])
+        if code in snapshots_cache[day].get("stocks", {})
     ]
     series = series[-60:]
 
