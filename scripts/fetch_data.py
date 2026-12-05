@@ -17,7 +17,16 @@ HISTORY_FILE = DATA_DIR / "history.json"
 TZ = ZoneInfo("Asia/Shanghai")
 EASTMONEY_HOSTS = ["https://push2delay.eastmoney.com", "https://push2.eastmoney.com", "https://82.push2.eastmoney.com", "https://7.push2.eastmoney.com", "https://1.push2.eastmoney.com"]
 EASTMONEY_PATH = "/api/qt/clist/get"
-PAGE_SIZE = 5000
+PAGE_SIZE = 100
+MARKET_FILTERS = [
+    "m:0+t:6+f:!2",
+    "m:0+t:13+f:!2",
+    "m:0+t:80+f:!2",
+    "m:1+t:2+f:!2",
+    "m:1+t:23+f:!2",
+    "m:0+t:7+f:!2",
+    "m:1+t:3+f:!2",
+]
 MAX_HISTORY_DAYS = 90
 
 logging.basicConfig(
@@ -67,7 +76,7 @@ def get_constituents():
     return stocks
 
 
-def request_page(session, page):
+def request_page(session, page, market_filter):
     params = {
         "fid": "f62",
         "po": "1",
@@ -77,14 +86,14 @@ def request_page(session, page):
         "fltt": "2",
         "invt": "2",
         "ut": "b2884a393a59ad64002292a3e90d46a5",
-        "fs": MARKET_FILTER,
+        "fs": market_filter,
         "fields": FIELDS,
         "fields1": FIELDS1,
     }
     response = None
     last_error = None
     # Rotate Eastmoney edge hosts on transient errors; use bounded backoff.
-    for attempt in range(20):
+    for attempt in range(10):
         host = EASTMONEY_HOSTS[attempt % len(EASTMONEY_HOSTS)]
         try:
             response = session.get(
@@ -110,7 +119,7 @@ def request_page(session, page):
             break
         except requests.RequestException as exc:
             last_error = str(exc)
-            if attempt == 19:
+            if attempt == 9:
                 break
             wait = min(2 ** (attempt // len(EASTMONEY_HOSTS) + 1), 12)
             logging.warning(
@@ -146,29 +155,49 @@ def fetch_market_flows():
         }
     )
 
-    first = request_page(session, 1)
-    total = int(first.get("total") or 0)
-    if total <= 0:
-        raise RuntimeError("东方财富资金流排名未返回有效总数")
+    # Eastmoney currently caps the response page at about 100 rows even when
+    # a larger pz is requested. Split the market universe into exchange/board
+    # filters, then paginate each segment using the observed 100-row limit.
+    merged = {}
+    for filter_index, market_filter in enumerate(MARKET_FILTERS, start=1):
+        first = request_page(session, 1, market_filter)
+        total = int(first.get("total") or 0)
+        if total <= 0:
+            logging.warning(
+                "市场分组%s没有返回有效数据，过滤条件=%s",
+                filter_index,
+                market_filter,
+            )
+            continue
 
-    pages = math.ceil(total / PAGE_SIZE)
-    records = []
-    for page in range(1, pages + 1):
-        if page == 1:
-            data = first
-        else:
-            time.sleep(1.2)
-            data = request_page(session, page)
+        pages = math.ceil(total / PAGE_SIZE)
+        for page in range(1, pages + 1):
+            if page == 1:
+                data = first
+            else:
+                time.sleep(1.5)
+                data = request_page(session, page, market_filter)
 
-        diff = data.get("diff") or []
-        if isinstance(diff, dict):
-            diff = list(diff.values())
-        records.extend(diff)
-        logging.info("资金流数据分页：%s/%s，累计%s条", page, pages, len(records))
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            for item in diff:
+                code = str(item.get("f12", "")).strip().zfill(6)
+                if code:
+                    merged[code] = item
 
-    if len(records) < 800:
-        raise RuntimeError(f"全市场资金流返回数量异常：{len(records)}")
-    return records
+        logging.info(
+            "市场分组%s/%s完成：过滤条件=%s，接口总数=%s，累计去重=%s",
+            filter_index,
+            len(MARKET_FILTERS),
+            market_filter,
+            total,
+            len(merged),
+        )
+
+    if not merged:
+        raise RuntimeError("东方财富各市场分组均未返回资金流数据")
+    return list(merged.values())
 
 
 def number(value):
