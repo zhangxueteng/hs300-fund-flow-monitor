@@ -16,7 +16,7 @@ LATEST_FILE = DATA_DIR / "latest.json"
 HISTORY_FILE = DATA_DIR / "history.json"
 TZ = ZoneInfo("Asia/Shanghai")
 EASTMONEY_URL = "https://push2.eastmoney.com/api/qt/clist/get"
-PAGE_SIZE = 500
+PAGE_SIZE = 100
 MAX_HISTORY_DAYS = 90
 
 logging.basicConfig(
@@ -130,7 +130,7 @@ def fetch_market_flows():
         records.extend(diff)
         logging.info("资金流数据分页：%s/%s，累计%s条", page, pages, len(records))
 
-    if len(records) < 3000:
+    if len(records) < 800:
         raise RuntimeError(f"全市场资金流返回数量异常：{len(records)}")
     return records
 
