@@ -84,7 +84,7 @@ def request_page(session, page):
     response = None
     last_error = None
     # Rotate Eastmoney edge hosts on transient errors; use bounded backoff.
-    for attempt in range(15):
+    for attempt in range(20):
         host = EASTMONEY_HOSTS[attempt % len(EASTMONEY_HOSTS)]
         try:
             response = session.get(
@@ -96,7 +96,7 @@ def request_page(session, page):
                 raise RuntimeError("东方财富接口返回 HTTP 429，已停止请求以避免延长限流")
             if response.status_code in (500, 502, 503, 504):
                 last_error = f"HTTP {response.status_code} from {host}"
-                wait = min(2 ** (attempt // len(EASTMONEY_HOSTS) + 1), 12)
+                wait = min(3 ** (attempt // len(EASTMONEY_HOSTS) + 1), 30)
                 logging.warning(
                     "第%s页请求%s失败（%s），%s秒后切换节点重试",
                     page,
@@ -110,7 +110,7 @@ def request_page(session, page):
             break
         except requests.RequestException as exc:
             last_error = str(exc)
-            if attempt == 14:
+            if attempt == 19:
                 break
             wait = min(2 ** (attempt // len(EASTMONEY_HOSTS) + 1), 12)
             logging.warning(
@@ -157,7 +157,7 @@ def fetch_market_flows():
         if page == 1:
             data = first
         else:
-            time.sleep(0.45)
+            time.sleep(2.5)
             data = request_page(session, page)
 
         diff = data.get("diff") or []
