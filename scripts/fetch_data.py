@@ -15,7 +15,8 @@ DATA_DIR = ROOT / "data"
 LATEST_FILE = DATA_DIR / "latest.json"
 HISTORY_FILE = DATA_DIR / "history.json"
 TZ = ZoneInfo("Asia/Shanghai")
-EASTMONEY_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+EASTMONEY_HOSTS = ["https://push2.eastmoney.com", "https://82.push2.eastmoney.com", "https://7.push2.eastmoney.com", "https://1.push2.eastmoney.com"]
+EASTMONEY_PATH = "/api/qt/clist/get"
 PAGE_SIZE = 100
 MAX_HISTORY_DAYS = 90
 
@@ -81,25 +82,46 @@ def request_page(session, page):
         "fields1": FIELDS1,
     }
     response = None
-    for attempt in range(3):
-        response = session.get(
-            EASTMONEY_URL,
-            params=params,
-            timeout=(8, 25),
-        )
-        if response.status_code == 429:
-            raise RuntimeError("东方财富接口返回 HTTP 429，已停止请求以避免延长限流")
-        if response.status_code in (500, 502, 503, 504) and attempt < 2:
-            wait = 2 ** (attempt + 1)
+    last_error = None
+    # Rotate Eastmoney edge hosts on transient errors; use bounded backoff.
+    for attempt in range(8):
+        host = EASTMONEY_HOSTS[attempt % len(EASTMONEY_HOSTS)]
+        try:
+            response = session.get(
+                host + EASTMONEY_PATH,
+                params=params,
+                timeout=(8, 25),
+            )
+            if response.status_code == 429:
+                raise RuntimeError("东方财富接口返回 HTTP 429，已停止请求以避免延长限流")
+            if response.status_code in (500, 502, 503, 504):
+                last_error = f"HTTP {response.status_code} from {host}"
+                wait = min(2 ** (attempt // len(EASTMONEY_HOSTS) + 1), 12)
+                logging.warning(
+                    "第%s页请求%s失败（%s），%s秒后切换节点重试",
+                    page,
+                    host,
+                    last_error,
+                    wait,
+                )
+                time.sleep(wait)
+                continue
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            last_error = str(exc)
+            if attempt == 7:
+                raise
+            wait = min(2 ** (attempt // len(EASTMONEY_HOSTS) + 1), 12)
             logging.warning(
-                "第%s页遇到HTTP %s，%s秒后有限重试",
+                "第%s页请求异常（%s），%s秒后切换节点重试",
                 page,
-                response.status_code,
+                last_error,
                 wait,
             )
             time.sleep(wait)
-            continue
-        break
+    else:
+        raise requests.HTTPError(f"东方财富所有节点均请求失败：{last_error}")
     if response.status_code >= 500:
         raise requests.HTTPError(f"东方财富服务器错误：HTTP {response.status_code}")
     response.raise_for_status()
